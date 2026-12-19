@@ -226,7 +226,7 @@ describe("main() with --read-only", () => {
     );
     closers.push(() => handle.close());
     expect(stderr).toHaveBeenCalledWith(
-      "Usage: zen-storage [--transport stdio|streamable-http] [--read-only] [--confine-roots] [--read-only-dir <dir>]... [--allow-unconfirmed-delete] [allowed-directory] [additional-directories...]",
+      "Usage: zen-storage [--config <file>] [--transport stdio|streamable-http] [--read-only] [--confine-roots] [--read-only-dir <dir>]... [--allow-unconfirmed-delete] [allowed-directory] [additional-directories...]",
     );
   });
 });

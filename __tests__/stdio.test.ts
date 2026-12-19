@@ -14,6 +14,7 @@ import { pathToFileURL } from "url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { StdioServerHandle } from "@modelcontextprotocol/server/stdio";
 import { isEntryPoint, main, resolveAllowedDirectories } from "../index.js";
+import { SERVER_VERSION } from "../version.js";
 import { makeTempDir, quietStderr } from "./helpers.js";
 
 interface JsonRpcResponse {
@@ -109,14 +110,64 @@ function stderrText(): string {
 }
 
 describe("startup", () => {
+  it("loads a config without granting access to its path", async () => {
+    const config = path.join(dir, "zen storage.json");
+    const target = path.join(dir, "notes.txt");
+    await fs.writeFile(config, '\uFEFF{"confirmDelete":false}');
+    await fs.writeFile(target, "test");
+    await session.start(["--config", config, dir]);
+    await session.initialize();
+    session.send(2, "tools/call", {
+      name: "list_allowed_directories",
+      arguments: {},
+    });
+    expect((await session.response(2)).result?.structuredContent).toEqual({
+      content: `Allowed directories:\n${dir}`,
+    });
+    session.send(3, "tools/call", {
+      name: "delete_file",
+      arguments: { path: target },
+    });
+    expect((await session.response(3)).result?.structuredContent).toEqual({
+      content: `Successfully deleted file ${target}`,
+    });
+    expect(await fs.readdir(dir)).toEqual(["zen storage.json"]);
+  });
+
+  it.each([
+    ["{", /SyntaxError/],
+    ['{"confirmDelete":"false"}', /confirmDelete/],
+    ['{"confirmDelete":false,"typo":true}', /typo/],
+  ] as const)("rejects invalid settings %s at startup", async (text, reason) => {
+    const config = path.join(dir, "settings.json");
+    await fs.writeFile(config, text);
+    await expect(session.start(["--config", config, dir])).rejects.toThrow(reason);
+  });
+
+  it("rejects missing and repeated config paths", async () => {
+    const config = path.join(dir, "missing.json");
+    await expect(session.start(["--config", config, dir])).rejects.toThrow(
+      /missing\.json/,
+    );
+    await expect(session.start(["--config"])).rejects.toThrow(/needs a file path/);
+    await expect(
+      session.start(["--config", "--read-only", dir]),
+    ).rejects.toThrow(/needs a file path/);
+    await expect(
+      session.start(["--config", config, "--config", config]),
+    ).rejects.toThrow(/only be specified once/);
+  });
+
   it("serves over stdio with the directories from argv", async () => {
     await session.start([dir]);
-    expect(stderr).toHaveBeenCalledWith(
-      "Zen Storage running on stdio",
+    expect(stderr).toHaveBeenNthCalledWith(
+      1,
+      `Zen Storage v${SERVER_VERSION} running on stdio`,
     );
     const init = await session.initialize();
     expect(init.result?.serverInfo).toMatchObject({
       name: "zen-storage",
+      version: SERVER_VERSION,
     });
     session.send(2, "tools/call", {
       name: "list_allowed_directories",
@@ -130,7 +181,7 @@ describe("startup", () => {
   it("prints usage, and waits for roots, when started with no directories", async () => {
     await session.start([]);
     expect(stderrText()).toContain(
-      "Usage: zen-storage [--transport stdio|streamable-http] [--read-only] [--confine-roots] [--read-only-dir <dir>]... [--allow-unconfirmed-delete] [allowed-directory] [additional-directories...]",
+      "Usage: zen-storage [--config <file>] [--transport stdio|streamable-http] [--read-only] [--confine-roots] [--read-only-dir <dir>]... [--allow-unconfirmed-delete] [allowed-directory] [additional-directories...]",
     );
     expect(stderrText()).toContain(
       "At least one directory must be provided by EITHER method for the server to operate.",

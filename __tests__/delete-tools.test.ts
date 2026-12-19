@@ -146,6 +146,32 @@ const shown = (p: string) => `"${p.replaceAll("\\", "\\\\")}"`;
 const exists = (p: string) => fsSync.lstatSync(p, { throwIfNoEntry: false });
 
 describe.each(ERAS)("the delete tools on %s", (_label, mode) => {
+  it("skips prompts but still checks paths and recursion", async () => {
+    const protectedFile = path.join(outside, "keep.txt");
+    await fs.writeFile(protectedFile, "keep");
+    const { client, asked } = await session(mode, () => ({ action: "decline" }), {
+      confirmDelete: false,
+    });
+    const { tools } = await client.listTools();
+    for (const name of ["delete_file", "delete_directory"]) {
+      const tool = tools.find((tool) => tool.name === name);
+      expect(tool?.description).toContain("without asking for confirmation");
+      expect(tool?.annotations?.destructiveHint).toBe(true);
+    }
+    const result = await call(client, "delete_file", { path: protectedFile });
+    expect(result.isError).toBe(true);
+    expect(await fs.readFile(protectedFile, "utf8")).toBe("keep");
+    await fs.writeFile(path.join(empty, "child"), "test");
+    expectError(
+      await call(client, "delete_directory", { path: empty }),
+      /not empty/,
+    );
+    await call(client, "delete_directory", { path: empty, recursive: true });
+    await call(client, "delete_file", { path: file });
+    expect(asked).toEqual([]);
+    expect(await fs.readdir(dir)).toEqual([]);
+  });
+
   it("delete_file asks, naming the path, and deletes on confirmation", async () => {
     const { client, asked } = await session(mode);
     const result = await call(client, "delete_file", { path: file });
@@ -589,6 +615,42 @@ describe("over Streamable HTTP", () => {
   }
 
   const accepted = { inputResponses: { confirm: CONFIRM } };
+
+  it.each(["{}", '{"confirmDelete":true}'])(
+    "keeps confirmation enabled for %s",
+    async (settings) => {
+      const config = path.join(outside, "settings.json");
+      await fs.writeFile(config, settings);
+      const { client, asked } = await connectTo(
+        await start("--config", config),
+        answering("auto", () => ({ action: "decline" })),
+      );
+      expectError(await call(client, "delete_file", { path: file }), /declined/);
+      expect(asked).toHaveLength(1);
+      expect(exists(file)).toBeDefined();
+    },
+  );
+
+  it("reads config once and respects read-only directories", async () => {
+    const config = path.join(outside, "settings.json");
+    await fs.writeFile(config, '{"confirmDelete":false}');
+    const url = await start(`--config=${config}`, "--read-only-dir", empty);
+    await fs.writeFile(config, "{}");
+    const { client, asked } = await connectTo(
+      url,
+      answering("auto", () => CONFIRM),
+    );
+    const protectedFile = path.join(empty, "keep");
+    await fs.writeFile(protectedFile, "test");
+    expectError(
+      await call(client, "delete_file", { path: protectedFile }),
+      /read-only/i,
+    );
+    await call(client, "delete_file", { path: file });
+    expect(asked).toEqual([]);
+    expect(exists(file)).toBeUndefined();
+    expect(exists(protectedFile)).toBeDefined();
+  });
 
   it("asks and deletes on 2026-07-28, though each round is a new server", async () => {
     const { client, asked } = await connectTo(

@@ -18,6 +18,7 @@ import { realpathSync } from "fs";
 import fs from "fs/promises";
 import path from "path";
 import { fileURLToPath } from "url";
+import { z } from "zod";
 import {
   serveStdio,
   StdioServerTransport,
@@ -26,11 +27,13 @@ import {
 import {
   assertRepresentableDirectoryArgument,
   assertRepresentableDirectoryPath,
+  isRepresentablePath,
   normalizePathFormat,
   expandHome,
   realpathWithRetry,
 } from "./path-utils.js";
 import { createServer } from "./server.js";
+import { SERVER_VERSION } from "./version.js";
 import {
   httpEndpoint,
   startHttpServer,
@@ -43,6 +46,27 @@ import {
   type ReadOnlyDirectories,
 } from "./read-only-directories.js";
 import { ALLOW_UNCONFIRMED_DELETE } from "./confirm-delete.js";
+
+const ConfigSchema = z.strictObject({
+  confirmDelete: z.boolean().default(true),
+});
+
+/** Read once at startup, before opening either transport. */
+async function loadConfig(file?: string) {
+  if (file === undefined) return ConfigSchema.parse({});
+  const absolute = path.resolve(expandHome(file));
+  if (!isRepresentablePath(absolute)) {
+    throw new Error(`Invalid --config path: ${file}`);
+  }
+  try {
+    const text = await fs.readFile(absolute, "utf8");
+    return ConfigSchema.parse(JSON.parse(text.replace(/^\uFEFF/, "")));
+  } catch (error) {
+    const reason =
+      error instanceof z.ZodError ? z.prettifyError(error) : String(error);
+    throw new Error(`Cannot load --config file ${absolute}: ${reason}`);
+  }
+}
 
 /**
  * Resolve the allowed directories given on the command line, warning about and
@@ -124,6 +148,8 @@ export async function resolveAllowedDirectories(
 
 /** What the command line asks for: the directories, and the options. */
 export interface ParsedArgs {
+  /** Optional JSON settings file, never an allowed directory. */
+  configFile?: string;
   /** The allowed directories, as given (resolveAllowedDirectories resolves them). */
   directories: string[];
   /** `--read-only`: serve only the tools that cannot change anything (#632). */
@@ -187,6 +213,16 @@ export function parseArgs(args: string[]): ParsedArgs {
       options = false;
     } else if (options && arg === "--read-only") {
       parsed.readOnly = true;
+    } else if (options && (arg === "--config" || arg.startsWith("--config="))) {
+      if (parsed.configFile !== undefined) {
+        throw new Error("--config may only be specified once");
+      }
+      const file =
+        arg === "--config" ? args[++index] : arg.slice("--config=".length);
+      if (!file || file.startsWith("--")) {
+        throw new Error("--config needs a file path");
+      }
+      parsed.configFile = file;
     } else if (options && arg === "--confine-roots") {
       parsed.confineRoots = true;
     } else if (options && arg === ALLOW_UNCONFIRMED_DELETE) {
@@ -232,6 +268,7 @@ export async function main(
   stdout: Writable = process.stdout,
 ): Promise<StdioServerHandle | RunningHttpServer> {
   const {
+    configFile,
     directories,
     readOnly,
     confineRoots,
@@ -239,6 +276,7 @@ export async function main(
     allowUnconfirmedDelete,
     transport,
   } = parseArgs(args);
+  const { confirmDelete } = await loadConfig(configFile);
   if (transport === "streamable-http") {
     // Rejects, so the server does not start, on a read-only directory that
     // cannot be resolved, as on stdio.
@@ -258,16 +296,18 @@ export async function main(
           readOnly,
           confineRoots,
           readOnlyDirectories: resolvedReadOnlyDirectories,
+          confirmDelete,
           allowUnconfirmedDelete,
         }),
       httpEndpoint(),
     );
     console.error(
-      `Zen Storage running on Streamable HTTP at ${running.url}`,
+      `Zen Storage v${SERVER_VERSION} running on Streamable HTTP at ${running.url}`,
     );
     announceOptions(
       readOnly,
       resolvedReadOnlyDirectories.directories,
+      confirmDelete,
       allowUnconfirmedDelete,
     );
     console.error(
@@ -277,7 +317,7 @@ export async function main(
   }
   if (directories.length === 0 && readOnlyDirectories.length === 0) {
     console.error(
-      "Usage: zen-storage [--transport stdio|streamable-http] [--read-only] [--confine-roots] [--read-only-dir <dir>]... [--allow-unconfirmed-delete] [allowed-directory] [additional-directories...]",
+      "Usage: zen-storage [--config <file>] [--transport stdio|streamable-http] [--read-only] [--confine-roots] [--read-only-dir <dir>]... [--allow-unconfirmed-delete] [allowed-directory] [additional-directories...]",
     );
     console.error("Note: Allowed directories can be provided via:");
     console.error("  1. Command-line arguments (shown above)");
@@ -308,6 +348,7 @@ export async function main(
         readOnly,
         confineRoots,
         readOnlyDirectories: resolvedReadOnlyDirectories,
+        confirmDelete,
         allowUnconfirmedDelete,
         onCannotOperate: () => process.exit(1),
       }),
@@ -322,10 +363,11 @@ export async function main(
       },
     },
   );
-  console.error("Zen Storage running on stdio");
+  console.error(`Zen Storage v${SERVER_VERSION} running on stdio`);
   announceOptions(
     readOnly,
     resolvedReadOnlyDirectories.directories,
+    confirmDelete,
     allowUnconfirmedDelete,
   );
   if (confineRoots && allowedDirectories.length === 0) {
@@ -370,6 +412,7 @@ function releasingOnClose<T extends { close(): Promise<void> }>(
 function announceOptions(
   readOnly: boolean,
   readOnlyDirectories: readonly string[],
+  confirmDelete: boolean,
   allowUnconfirmedDelete: boolean,
 ): void {
   if (readOnly) {
@@ -381,9 +424,13 @@ function announceOptions(
     console.error(describeReadOnlyDirectories(readOnlyDirectories));
   }
   // Read-only mode withholds the delete tools, so there the flag does nothing.
-  if (allowUnconfirmedDelete && !readOnly) {
+  if (!readOnly && !confirmDelete) {
     console.error(
-      "Unconfirmed deletion allowed: a client that cannot ask the user to confirm can delete files and empty directories",
+      "Delete confirmation disabled for all clients, including recursive deletion",
+    );
+  } else if (allowUnconfirmedDelete && !readOnly) {
+    console.error(
+      "Unconfirmed deletion allowed for clients that cannot ask the user to confirm",
     );
   }
 }

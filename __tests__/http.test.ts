@@ -26,6 +26,7 @@ import {
 } from "../http.js";
 import { HTTP_NEEDS_DIRECTORIES_ERROR, main, parseArgs } from "../index.js";
 import { createServer } from "../server.js";
+import { SERVER_VERSION } from "../version.js";
 
 const ERAS = [
   ["2026-07-28", { mode: { pin: "2026-07-28" } }, "modern"],
@@ -104,8 +105,9 @@ describe("main() over Streamable HTTP", () => {
 
   it("announces the URL, the options and the directories on stderr", async () => {
     const url = (await start("--read-only", dir)).url;
-    expect(console.error).toHaveBeenCalledWith(
-      `Zen Storage running on Streamable HTTP at ${url}`,
+    expect(console.error).toHaveBeenNthCalledWith(
+      1,
+      `Zen Storage v${SERVER_VERSION} running on Streamable HTTP at ${url}`,
     );
     expect(console.error).toHaveBeenCalledWith(
       "Read-only mode: only tools that cannot change the filesystem are served",

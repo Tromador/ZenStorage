@@ -380,11 +380,9 @@ export interface ServerOptions {
    * since the other directories are writable.
    */
   readOnlyDirectories?: ReadOnlyDirectories;
-  /**
-   * Let the delete tools delete without asking when the client cannot be
-   * asked (`--allow-unconfirmed-delete`, #5723). Without it such a delete is
-   * refused. A client that supports form elicitation is asked either way.
-   */
+  /** Only an explicit false disables confirmation for all clients. */
+  confirmDelete?: boolean;
+  /** Allow deletion when confirmation is enabled but the client cannot ask. */
   allowUnconfirmedDelete?: boolean;
 }
 
@@ -1194,7 +1192,16 @@ export function createServer(
     },
   );
 
-  // delete_file and delete_directory (#5723). With a client that can be asked,
+  const askBeforeDelete = options.confirmDelete !== false;
+  const confirmationText = !askBeforeDelete
+    ? "The server deletes without asking for confirmation. "
+    : "The server asks for confirmation when the client supports it. " +
+      "Declining or cancelling deletes nothing. " +
+      (options.allowUnconfirmedDelete
+        ? "Clients that cannot ask may delete without confirmation. "
+        : "If the client cannot ask the user, the delete is refused. ");
+
+  // When confirmation is enabled and the client can ask,
   // the handler runs at least twice: once to return the question, and again
   // when the answer arrives. Each run validates the path from scratch, so what
   // is deleted was checked after the user answered, and confirmDelete accepts
@@ -1205,7 +1212,7 @@ export function createServer(
       args: { path: string; recursive?: boolean },
       ctx: ServerContext,
     ): Promise<CallToolResult | InputRequiredResult> => {
-      const answer = takeAnswer(ctx);
+      const answer = askBeforeDelete ? takeAnswer(ctx) : undefined;
       const entry = await findDeletable(
         args.path,
         kind,
@@ -1213,13 +1220,15 @@ export function createServer(
         readOnlyDirectories,
         kind === "directory" && args.recursive === true,
       );
-      const question = await confirmDelete(
-        entry,
-        answer,
-        canAskUser(server, ctx, options.era ?? "legacy"),
-        options.allowUnconfirmedDelete === true,
-      );
-      if (question !== undefined) return question;
+      if (askBeforeDelete) {
+        const question = await confirmDelete(
+          entry,
+          answer,
+          canAskUser(server, ctx, options.era ?? "legacy"),
+          options.allowUnconfirmedDelete === true,
+        );
+        if (question !== undefined) return question;
+      }
       await deleteEntry(entry, readOnlyDirectories);
       const text = `Successfully deleted ${kind} ${args.path}`;
       return {
@@ -1233,9 +1242,8 @@ export function createServer(
     {
       title: "Delete File",
       description:
-        "Permanently delete one file; there is no trash and no undo. The user is asked to " +
-        "confirm first, and anything but a confirmation deletes nothing. If the client " +
-        "cannot ask the user, the delete is refused unless the server was started to allow it. " +
+        "Permanently delete one file; there is no trash and no undo. " +
+        confirmationText +
         "Refuses a directory (use delete_directory) and a symbolic link, whose target is never " +
         "deleted. Only works within allowed directories.",
       inputSchema: jsonSchema2020(DeleteFileArgsSchema.shape),
@@ -1256,10 +1264,10 @@ export function createServer(
       title: "Delete Directory",
       description:
         "Permanently delete one directory. It must be empty unless recursive is true, " +
-        "which removes the entire tree, including hidden entries. The user is asked to confirm " +
-        "first, and anything but a confirmation deletes nothing. If the client cannot ask the " +
-        "user, the delete is refused unless the server was started to allow it. An allowed " +
-        "directory itself and a symbolic link are refused. Only works within allowed directories.",
+        "which removes the entire tree, including hidden entries. " +
+        confirmationText +
+        "An allowed directory itself and a symbolic link are refused. " +
+        "Only works within allowed directories.",
       inputSchema: jsonSchema2020(DeleteDirectoryArgsSchema.shape),
       outputSchema: jsonSchema2020({ content: z.string() }),
       annotations: {

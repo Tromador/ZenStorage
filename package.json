@@ -1,6 +1,6 @@
 {
   "name": "@tromador/zen-storage",
-  "version": "1.0.0-dev.0",
+  "version": "1.1.0",
   "description": "Read, edit and manage files in selected directories and extract text from PDF pages.",
   "mcpName": "io.github.Tromador/zen-storage",
   "license": "SEE LICENSE IN LICENSE",
