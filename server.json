@@ -1,0 +1,35 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.Tromador/zen-storage",
+  "title": "Zen Storage",
+  "description": "Read, edit and manage files in selected directories and extract text from PDF pages.",
+  "repository": {
+    "url": "https://github.com/Tromador/ZenStorage",
+    "source": "github"
+  },
+  "version": "1.0.0-dev.0",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "@tromador/zen-storage",
+      "version": "1.0.0-dev.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "--confine-roots"
+        },
+        {
+          "type": "positional",
+          "valueHint": "allowed_directory",
+          "description": "A directory the server may read and write. Repeat for each directory to allow.",
+          "format": "filepath",
+          "isRequired": true,
+          "isRepeated": true
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,39 @@
+{
+  "name": "@tromador/zen-storage",
+  "version": "1.0.0-dev.0",
+  "description": "Read, edit and manage files in selected directories and extract text from PDF pages.",
+  "mcpName": "io.github.Tromador/zen-storage",
+  "license": "SEE LICENSE IN LICENSE",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Tromador/ZenStorage.git"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "zen-storage": "dist/index.js"
+  },
+  "files": [
+    "dist/*.js"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "prepack": "npm run build",
+    "test": "npm run build && vitest run"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/node": "2.1.2",
+    "@modelcontextprotocol/server": "2.5.0",
+    "diff": "^9.0.0",
+    "minimatch": "^11.0.8",
+    "zod": "^4.2.0"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "2.5.0",
+    "@types/node": "^24",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2"
+  }
+}
