@@ -78,6 +78,47 @@ describe("page-bounded Poppler calls", () => {
     expect(run.mock.calls[1][1]).toContain("521");
   });
 
+  it.each(["size", "mtime"])(
+    "discards multiple ranges if the source changes in %s alone",
+    async (change) => {
+      const time = 1_600_000_000;
+      await fs.utimes(pdf, time, time);
+      const run: PdfTextRunner = async (_exe, args) => {
+        if (args[args.indexOf("-f") + 1] === "1") {
+          if (change === "size") await fs.appendFile(pdf, "x");
+          await fs.utimes(pdf, time, change === "size" ? time : time + 60);
+        }
+        return "page\f";
+      };
+      await expect(
+        extractPdfPages(
+          pdf,
+          [
+            { first: 1, last: 1 },
+            { first: 3, last: 3 },
+          ],
+          run,
+        ),
+      ).rejects.toThrow(/changed during extraction/);
+    },
+  );
+
+  it("counts headings and separators at the exact text limit", async () => {
+    const headings = "Source: " + pdf + "\n\nPDF page 1\n\n\nPDF page 2\n";
+    const body = "x".repeat(120_000 - headings.length);
+    const ranges = [{ first: 1, last: 2 }];
+    const text = await extractPdfPages(
+      pdf,
+      ranges,
+      async () => "\f" + body + "\f",
+    );
+    expect(text).toBe(headings + body);
+    // Only the separators put this result over the limit.
+    await expect(
+      extractPdfPages(pdf, ranges, async () => "\f" + body + "x\f"),
+    ).rejects.toThrow(/context-safe text limit/);
+  });
+
   it("refuses unexpected page segment counts instead of mislabelling them", async () => {
     const run: PdfTextRunner = async () => "only one page\f";
     await expect(

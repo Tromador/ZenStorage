@@ -678,6 +678,17 @@ describe("Lib Functions", () => {
           ).rejects.toThrow("Access denied - path outside allowed directories");
         });
 
+        it("does not use missing inodes to confirm a case variant", async () => {
+          mockLstatBigInt.mockResolvedValue({
+            dev: 2817875038n,
+            ino: 0n,
+            birthtimeNs: 0n,
+          });
+          await expect(
+            validatePath(requestedFile, allowedDirs, "read"),
+          ).rejects.toThrow("Access denied - path outside allowed directories");
+        });
+
         it("refuses when the two spellings are different entries", async () => {
           let ino = 0n;
           mockLstatBigInt.mockImplementation(
@@ -1339,17 +1350,9 @@ describe("Lib Functions", () => {
       });
 
       it("opens the file through its pinned directory", async () => {
-        // Mock file handle with proper typing
-        const mockFileHandle = {
-          read: vi.fn(),
-          close: vi.fn(),
-        };
-
-        mockFileHandle.read.mockResolvedValue({ bytesRead: 0 });
-        mockFileHandle.close.mockResolvedValue(undefined);
-
+        const content = Buffer.from("line\n");
         mockPinned.openFileForReading.mockResolvedValue(
-          asFileHandle(mockFileHandle, 100),
+          asFileHandle(createMockFileHandle(content), content.length),
         );
 
         await tailFile("/test/file.txt", 2);
@@ -1360,26 +1363,13 @@ describe("Lib Functions", () => {
       });
 
       it("handles files with content and returns last lines", async () => {
-        const mockFileHandle = {
-          read: vi.fn(),
-          close: vi.fn(),
-        };
-
-        // Simulate reading file content in chunks
-        mockFileHandle.read
-          .mockResolvedValueOnce({
-            bytesRead: 20,
-            buffer: Buffer.from("line3\nline4\nline5\n"),
-          })
-          .mockResolvedValueOnce({ bytesRead: 0 });
-        mockFileHandle.close.mockResolvedValue(undefined);
-
+        const content = Buffer.from("line3\nline4\nline5\n");
+        const mockFileHandle = createMockFileHandle(content);
         mockPinned.openFileForReading.mockResolvedValue(
-          asFileHandle(mockFileHandle, 50),
+          asFileHandle(mockFileHandle, content.length),
         );
 
-        await tailFile("/test/file.txt", 2);
-
+        expect(await tailFile("/test/file.txt", 2)).toBe("line4\nline5");
         expect(mockFileHandle.close).toHaveBeenCalled();
       });
 
@@ -1413,7 +1403,9 @@ describe("Lib Functions", () => {
           asFileHandle(mockFileHandle, 100),
         );
 
-        await tailFile("/test/file.txt", 5);
+        await expect(tailFile("/test/file.txt", 5)).rejects.toThrow(
+          /unexpected end of file/i,
+        );
 
         expect(mockFileHandle.close).toHaveBeenCalled();
       });

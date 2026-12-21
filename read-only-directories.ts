@@ -453,12 +453,14 @@ export async function assertWritable(
   }
 }
 
-/** The stderr line listing the read-only directories, logged at startup. */
+/** Shared by startup diagnostics and list_allowed_directories. */
 export function describeReadOnlyDirectories(
   readOnlyDirectories: readonly string[],
 ): string {
   return [
-    "Read-only directories (writes refused, whatever the allowed directories in force):",
+    "Read-only directories (configured paths, plus file identity where available):",
     ...readOnlyDirectories.map((dir) => `  ${dir}`),
+    "Recursive deletion does not check every descendant by identity. A moved directory or unlisted bind mount may lose protection.",
+    "On SSHFS mappings without inodes, protection relies on paths. Update paths and restart after moves. Enforce permissions on the remote host for all aliases.",
   ].join("\n");
 }

@@ -578,6 +578,7 @@ describe("over Streamable HTTP", () => {
     name: string,
     target: string,
     params: Record<string, unknown> = {},
+    capabilities: ClientCapabilities = { elicitation: {} },
   ) {
     const response = await fetch(url, {
       method: "POST",
@@ -598,7 +599,7 @@ describe("over Streamable HTTP", () => {
           _meta: {
             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
             "io.modelcontextprotocol/clientInfo": { name: "raw", version: "0" },
-            "io.modelcontextprotocol/clientCapabilities": { elicitation: {} },
+            "io.modelcontextprotocol/clientCapabilities": capabilities,
           },
           ...params,
         },
@@ -687,6 +688,50 @@ describe("over Streamable HTTP", () => {
       expect.stringMatching(/^Unconfirmed deletion allowed/),
     );
   });
+
+  it.each(["delete_file", "delete_directory"])(
+    "%s honours a reply even when the client drops form support",
+    async (name) => {
+      const url = await start("--allow-unconfirmed-delete");
+      const target = name === "delete_file" ? file : empty;
+      const other = path.join(dir, "other");
+      if (name === "delete_file") await fs.writeFile(other, "keep");
+      else await fs.mkdir(other);
+
+      for (const [response, retryPath, message] of [
+        [{ action: "decline" }, target, /declined/],
+        [{ action: "cancel" }, target, /cancelled/],
+        [
+          { action: "accept", content: { confirm: false } },
+          target,
+          /did not confirm/,
+        ],
+        [CONFIRM, other, /is not the entry/],
+        [undefined, target, /cannot ask/],
+      ] as const) {
+        const first = await rawCall(url, name, target);
+        expect(first.result?.resultType).toBe("input_required");
+        const reply = {
+          requestState: first.result?.requestState,
+          inputResponses: { confirm: response },
+        };
+        const { result } = await rawCall(url, name, retryPath, reply, {});
+        if (!result) throw new Error("Missing tool result");
+        expectError(result, message);
+        expect(exists(target)).toBeDefined();
+        expect(exists(other)).toBeDefined();
+      }
+
+      // A valid answer needs no fallback, even without the flag.
+      const strictUrl = await start();
+      const first = await rawCall(strictUrl, name, target);
+      const reply = { requestState: first.result?.requestState, ...accepted };
+      const { result } = await rawCall(strictUrl, name, target, reply, {});
+      expect(result?.isError).toBeFalsy();
+      expect(exists(target)).toBeUndefined();
+      expect(exists(other)).toBeDefined();
+    },
+  );
 
   it("asks anyway when a call arrives with an answer to no question", async () => {
     const { result } = await rawCall(
@@ -834,6 +879,228 @@ describe("over Streamable HTTP", () => {
       ...decline,
     });
     expectError(result as CallToolResult, /the user declined/);
+  });
+});
+
+describe.each(["file", "directory"] as const)("a %s with no inode", (kind) => {
+  let target: string;
+  let metadata: { size: bigint; mtimeNs: bigint };
+
+  beforeEach(async () => {
+    target = kind === "file" ? file : empty;
+    const { size, mtimeNs } = await fs.lstat(target, { bigint: true });
+    metadata = { size, mtimeNs };
+    const identity = { dev: 2817875038n, ino: 0n, birthtimeNs: 0n };
+    const lstat = fs.lstat.bind(fs);
+    vi.spyOn(fs, "lstat").mockImplementation(async (name, options) => {
+      const stats = await lstat(name, options);
+      if (name === target && options?.bigint) {
+        Object.assign(stats, identity, metadata);
+      }
+      return stats;
+    });
+    const lstatSync = fsSync.lstatSync.bind(fsSync);
+    vi.spyOn(fsSync, "lstatSync").mockImplementation((name, options) => {
+      const stats = lstatSync(name, options);
+      if (name === path.basename(target) && options?.bigint && stats) {
+        Object.assign(stats, identity, metadata);
+      }
+      return stats;
+    });
+  });
+
+  it.each(["size", "mtimeNs"] as const)(
+    "requires fresh approval if %s changes during the question",
+    async (field) => {
+      const { client, asked } = await session("auto", () => {
+        if (asked.length === 1) metadata[field]++;
+        return CONFIRM;
+      });
+      const remove = () => call(client, `delete_${kind}`, { path: target });
+      expectError(await remove(), /is not the entry/);
+      expect(exists(target)).toBeDefined();
+      expect((await remove()).isError).toBeFalsy();
+      expect(asked).toHaveLength(2);
+      expect(exists(target)).toBeUndefined();
+    },
+  );
+
+  it.each(["size", "mtimeNs"] as const)(
+    "refuses a %s change after revalidation",
+    async (field) => {
+      const entry = await findDeletable(target, kind, [dir]);
+      metadata[field]++;
+      await expect(deleteEntry(entry)).rejects.toThrow(/after it was checked/);
+      expect(exists(target)).toBeDefined();
+    },
+  );
+});
+
+// Some Windows network filesystems (SSHFS-Win) discard the error of a failed
+// delete, and answer a refused one by listing the directory as empty.
+describe("where the system can report a delete it did not make", () => {
+  const { platform } = process;
+  const as = (value: string) =>
+    Object.defineProperty(process, "platform", { value });
+  const CASES = [
+    ["file", false, "unlinkSync"],
+    ["directory", false, "rmdirSync"],
+    ["directory", true, "rmSync"],
+  ] as const;
+  let tree: string;
+
+  beforeEach(async () => {
+    tree = path.join(dir, "tree");
+    await fs.mkdir(path.join(tree, "a", "b"), { recursive: true });
+    await fs.writeFile(path.join(tree, "a", "b", "c.txt"), "c");
+  });
+
+  afterEach(() => as(platform));
+
+  const entryFor = (kind: "file" | "directory", recursive: boolean) =>
+    findDeletable(
+      kind === "file" ? file : recursive ? tree : empty,
+      kind,
+      [dir],
+      NO_READ_ONLY_DIRECTORIES,
+      recursive,
+    );
+
+  it.each(CASES)(
+    "reports a %s (recursive: %s) that is still there, without trying again",
+    async (kind, recursive, remove) => {
+      const entry = await entryFor(kind, recursive);
+      const removal = vi.spyOn(fsSync, remove).mockImplementation(() => {});
+      as("win32");
+      const failure = await deleteEntry(entry).catch((error) => error);
+      expect(failure.message).toContain(
+        `Deletion failed: ${entry.path} still exists`,
+      );
+      expect(failure.message.includes("may have been deleted")).toBe(recursive);
+      expect(removal).toHaveBeenCalledOnce();
+      expect(exists(entry.path)).toBeDefined();
+    },
+  );
+
+  it.each(CASES)(
+    "reports a %s (recursive: %s) whose removal cannot be verified",
+    async (kind, recursive, remove) => {
+      const entry = await entryFor(kind, recursive);
+      const real = fsSync[remove] as (...args: unknown[]) => void;
+      vi.spyOn(fsSync, remove).mockImplementation((...args: unknown[]) => {
+        real(...args);
+        vi.spyOn(fsSync, "lstatSync").mockImplementationOnce(() => {
+          throw Object.assign(new Error("EPERM: lstat"), { code: "EPERM" });
+        });
+      });
+      as("win32");
+      const failure = await deleteEntry(entry).catch((error) => error);
+      expect(failure.message).toContain(
+        `Deletion could not be verified: ${entry.path} (EPERM)`,
+      );
+      expect(failure.message.includes("may have been deleted")).toBe(recursive);
+    },
+  );
+
+  it.each(CASES)(
+    "deletes a %s (recursive: %s) and finds it gone",
+    async (kind, recursive) => {
+      const entry = await entryFor(kind, recursive);
+      as("win32");
+      await deleteEntry(entry);
+      expect(exists(entry.path)).toBeUndefined();
+    },
+  );
+
+  it("mentions a partial delete when the removal itself fails", async () => {
+    const entry = await entryFor("directory", true);
+    vi.spyOn(fsSync, "rmSync").mockImplementation(() => {
+      throw Object.assign(new Error("ENOTEMPTY: rm"), { code: "ENOTEMPTY" });
+    });
+    as("win32");
+    await expect(deleteEntry(entry)).rejects.toThrow(
+      /^ENOTEMPTY: rm\. Some of its contents may have been deleted/,
+    );
+  });
+
+  it("lists a tree first, which such a filesystem needs to remove it", async () => {
+    const entry = await entryFor("directory", true);
+    let listed = false;
+    const { readdirSync, rmSync } = fsSync;
+    vi.spyOn(fsSync, "readdirSync").mockImplementation(((p: string) => {
+      listed ||= path.resolve(p) === tree;
+      return readdirSync(p);
+    }) as typeof fsSync.readdirSync);
+    vi.spyOn(fsSync, "rmSync").mockImplementation((p, options) => {
+      if (listed) rmSync(p, options);
+    });
+    as("win32");
+    await deleteEntry(entry);
+    expect(exists(tree)).toBeUndefined();
+  });
+
+  it("leaves a listing that fails for the removal to settle", async () => {
+    const entry = await entryFor("directory", true);
+    vi.spyOn(fsSync, "readdirSync").mockImplementationOnce(() => {
+      throw Object.assign(new Error("EIO"), { code: "EIO" });
+    });
+    as("win32");
+    await deleteEntry(entry);
+    expect(exists(tree)).toBeUndefined();
+  });
+
+  it("does not list an entry that fails the first check", async () => {
+    const entry = await entryFor("directory", true);
+    await fs.rename(tree, `${tree}.away`);
+    await fs.mkdir(tree);
+    const list = vi.spyOn(fsSync, "readdirSync");
+    as("win32");
+    await expect(deleteEntry(entry)).rejects.toThrow(/after it was checked/);
+    expect(list).not.toHaveBeenCalled();
+  });
+
+  it("refuses a tree replaced while it was being listed", async () => {
+    const entry = await entryFor("directory", true);
+    vi.spyOn(fsSync, "readdirSync").mockImplementationOnce(() => {
+      fsSync.renameSync(tree, `${tree}.away`);
+      fsSync.mkdirSync(tree);
+      fsSync.writeFileSync(path.join(tree, "other.txt"), "other");
+      return [];
+    });
+    const removal = vi.spyOn(fsSync, "rmSync");
+    as("win32");
+    await expect(deleteEntry(entry)).rejects.toThrow(/after it was checked/);
+    expect(removal).not.toHaveBeenCalled();
+    expect(exists(path.join(tree, "other.txt"))).toBeDefined();
+    expect(exists(path.join(`${tree}.away`, "a", "b", "c.txt"))).toBeDefined();
+  });
+
+  it("checks read-only directories again after listing", async () => {
+    const { identity } = await entryFor("directory", true);
+    const readOnly = new Map<string, string>();
+    vi.spyOn(fsSync, "readdirSync").mockImplementationOnce(() => {
+      readOnly.set(`${identity.dev}:${identity.ino}`, tree);
+      return [];
+    });
+    as("win32");
+    expect(() =>
+      removeEntryInDirectory(tree, "directory", identity, readOnly, true),
+    ).toThrow(/^Access denied - read-only directory/);
+    expect(exists(path.join(tree, "a", "b", "c.txt"))).toBeDefined();
+  });
+
+  it("neither lists nor looks again on other platforms", async () => {
+    const entry = await entryFor("directory", true);
+    const list = vi.spyOn(fsSync, "readdirSync");
+    const { rmSync } = fsSync;
+    vi.spyOn(fsSync, "rmSync").mockImplementation((p, options) => {
+      rmSync(p, options);
+      // Another process may take the name at once.
+      fsSync.mkdirSync(p);
+    });
+    as("linux");
+    await deleteEntry(entry);
+    expect(list).not.toHaveBeenCalled();
   });
 });
 

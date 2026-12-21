@@ -172,6 +172,19 @@ describe("read_text_file head and tail read in linear time", () => {
       },
     );
 
+    it.each([1, 3, 5])("tail, with reads of at most %i bytes", async (cap) => {
+      for (const content of [mixed, mixed + "\r\n"]) {
+        instrumentReads(cap);
+        expect(await read(content, "tail", 5)).toBe(expectedTail(content, 5));
+      }
+    });
+
+    it("refuses a tail read that stops making progress", async () => {
+      const stats = instrumentReads(0);
+      expect(await read(mixed, "tail", 1)).toMatch(/unexpected end of file/i);
+      expect(stats.reads).toBe(1);
+    });
+
     // Each case puts something across the 64 KiB boundary: a CRLF pair, a
     // multi-byte character, or the start of the first line asked for.
     const pad = (length: number) => "P".repeat(length);
@@ -199,6 +212,12 @@ describe("read_text_file head and tail read in linear time", () => {
         `head\n${pad(2 * CHUNK)}\n${pad(CHUNK / 2)}\n`,
       ],
     ];
+
+    it("completes short reads across a tail chunk boundary", async () => {
+      const content = "discard\n界" + pad(CHUNK - 7) + "\nlast";
+      instrumentReads(1023);
+      expect(await read(content, "tail", 2)).toBe(expectedTail(content, 2));
+    });
 
     it.each(tailCases)("tail, across %s at 64 KiB", async (_, content) => {
       for (const n of [0, 1, 2, 3, 5]) {

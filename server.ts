@@ -1046,8 +1046,8 @@ export function createServer(
         type: "file" | "directory";
         children?: TreeEntry[];
       }
-      const rootPath = args.path;
-      const visit = createEntryBudget("directory_tree", rootPath);
+      const rootPath = await validatePath(args.path, allowedDirectories, "read");
+      const visit = createEntryBudget("directory_tree", args.path);
 
       // `level` is the depth of currentPath's entries: 1 for those directly
       // in the requested path. A directory at the depth limit is listed but
@@ -1057,12 +1057,7 @@ export function createServer(
         excludePatterns: string[] = [],
         level: number = 1,
       ): Promise<TreeEntry[]> {
-        const validPath = await validatePath(
-          currentPath,
-          allowedDirectories,
-          "read",
-        );
-        const entries = await listValidatedDirectory(validPath, true);
+        const entries = await listValidatedDirectory(currentPath, true);
         const result: TreeEntry[] = [];
 
         for (const entry of entries) {
@@ -1088,7 +1083,11 @@ export function createServer(
             entry.isDirectory() &&
             (args.depth === undefined || level < args.depth)
           ) {
-            const subPath = path.join(currentPath, entry.name);
+            const subPath = await validatePath(
+              path.join(currentPath, entry.name),
+              allowedDirectories,
+              "read",
+            );
             entryData.children = await buildTree(
               subPath,
               excludePatterns,
@@ -1225,7 +1224,10 @@ export function createServer(
           entry,
           answer,
           canAskUser(server, ctx, options.era ?? "legacy"),
-          options.allowUnconfirmedDelete === true,
+          // Only a fresh call may use the fallback, never an unanswered retry.
+          options.allowUnconfirmedDelete === true &&
+            ctx.mcpReq.requestState() === undefined &&
+            ctx.mcpReq.inputResponses === undefined,
         );
         if (question !== undefined) return question;
       }

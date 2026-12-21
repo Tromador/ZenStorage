@@ -140,6 +140,25 @@ describe("edit_file and the file's encoding", () => {
     expect(await fs.readFile(file, "utf-8")).toBe("﻿line 1\nline two\n");
   });
 
+  it.each(["\uFEFF", ""])(
+    "keeps the original mark %j out of reused indentation",
+    async (mark) => {
+      await fs.writeFile(file, mark + "  first\r\n  next\r\n");
+      const result = await edit("first  ", "one\n  two\nthree");
+      expect(result.isError).toBeFalsy();
+      expect(await fs.readFile(file, "utf-8")).toBe(
+        mark + "  one\r\n    two\r\n  three\r\n  next\r\n",
+      );
+    },
+  );
+
+  it("does not count a mark in the matched text as an indent level", async () => {
+    await fs.writeFile(file, "\uFEFF  first\n");
+    const result = await edit("\uFEFFfirst  ", "one\n  two");
+    expect(result.isError).toBeFalsy();
+    expect(await fs.readFile(file, "utf-8")).toBe("\uFEFF  one\n    two\n");
+  });
+
   it("edits UTF-16 ASCII text without a byte order mark losslessly", async () => {
     // Its NUL bytes are valid UTF-8, so every byte the edit does not name
     // goes back as it was, the CR NUL LF NUL line endings included.

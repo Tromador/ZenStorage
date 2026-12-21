@@ -3,7 +3,7 @@
 // descriptor so it never has to resolve a previously validated path.
 import { spawn } from "node:child_process";
 import path from "node:path";
-import { withReadableDescriptor } from "./pinned-directory.js";
+import { statInDirectory, withReadableDescriptor } from "./pinned-directory.js";
 
 export interface PdfPageRange {
   first: number;
@@ -102,6 +102,8 @@ export async function extractPdfPages(
     throw new Error("Only .pdf source files are supported");
   }
   const started = Date.now();
+  const before = statInDirectory(pdfPath);
+  const separator = "\n\n";
   const output: string[] = [`Source: ${pdfPath}`];
   let characters = output[0].length;
 
@@ -141,7 +143,7 @@ export async function extractPdfPages(
 
     for (let i = 0; i < pages.length; i++) {
       const text = `PDF page ${first + i}\n${pages[i].trimEnd()}`;
-      characters += text.length;
+      characters += separator.length + text.length;
       if (characters > MAX_PDF_TEXT_CHARS) {
         throw new Error(
           "PDF extraction exceeds the context-safe text limit; request fewer pages",
@@ -150,5 +152,9 @@ export async function extractPdfPages(
       output.push(text);
     }
   }
-  return output.join("\n\n");
+  const after = statInDirectory(pdfPath);
+  if (before.size !== after.size || before.mtimeMs !== after.mtimeMs) {
+    throw new Error("PDF changed during extraction; retry the request");
+  }
+  return output.join(separator);
 }

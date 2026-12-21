@@ -20,7 +20,7 @@
 // operations undo what they did when a later step fails. An overwrite puts the
 // original bytes back when its write fails, on a full disk say
 // (replaceContent, #5905). The cross-device move copies, and so removes its
-// copy if a later step fails. The same-device move can anchor only one side of
+// copy if still identifiable on failure. A move can anchor only one side of
 // each rename (rename takes two paths), so it first moves its source to a
 // fresh random name inside the anchored source directory, renames only that
 // name across, checks it arrived by identity, and puts the source back if
@@ -45,8 +45,8 @@
 // narrows the race without closing it. A listing there has no leaf to check,
 // so the listed directory is checked on both sides of the read instead
 // (listedDirectoryIdentity, #5600): before and after, its path must resolve to
-// itself, so no link or junction is on it, and must name one and the same
-// directory by identity. A swap still in place at either check is refused; one
+// itself, so no link or junction is on it. Where available the directory
+// identity must also agree. A link present at either check is refused; one
 // made and undone between the two is not seen, so that too narrows the race
 // without closing it.
 // That gap is a decided limit of the implementation, not pending work:
@@ -107,7 +107,7 @@ function directoryChangedError(directory: string): Error {
 }
 
 /** What the identity check reads from a stat (always a BigInt stat). */
-type EntryIdentity = Pick<fs.BigIntStats, "dev" | "ino" | "size" | "mtimeNs">;
+type EntryIdentity = Pick<fs.BigIntStats, "dev" | "ino" | "mode" | "size" | "mtimeNs">;
 
 /**
  * Whether `pathStat` (an lstat of the path) and `handleStat` (an fstat of the
@@ -125,20 +125,35 @@ type EntryIdentity = Pick<fs.BigIntStats, "dev" | "ino" | "size" | "mtimeNs">;
  * modification time (in nanoseconds), and any difference refuses. It never
  * skips the check; a stale or changed size or time fails closed.
  */
-function isSameEntry(
+function compareEntryIdentity(
   pathStat: EntryIdentity,
   handleStat: EntryIdentity,
-): boolean {
-  if (pathStat.ino !== handleStat.ino) {
-    return false;
-  }
-  if (onWindows() && pathStat.dev === 0n) {
+): boolean | undefined {
+  const unknownDevice = onWindows() && pathStat.dev === 0n;
+  if (!unknownDevice && pathStat.dev !== handleStat.dev) return false;
+  // Zero is a missing file ID, even on a volume with a device number.
+  if (pathStat.ino === 0n || handleStat.ino === 0n) return undefined;
+  if (pathStat.ino !== handleStat.ino) return false;
+  if (unknownDevice) {
     return (
       pathStat.size === handleStat.size &&
       pathStat.mtimeNs === handleStat.mtimeNs
     );
   }
-  return pathStat.dev === handleStat.dev;
+  return true;
+}
+
+// A best-effort check before using an entry. Matching metadata cannot
+// establish ownership for cleanup or identify a directory in an ancestry walk.
+function matchesSnapshot(found: EntryIdentity, expected: EntryIdentity): boolean {
+  const same = compareEntryIdentity(found, expected);
+  if (same !== undefined) return same;
+  const type = BigInt(fs.constants.S_IFMT);
+  return (
+    (found.mode & type) === (expected.mode & type) &&
+    found.size === expected.size &&
+    found.mtimeNs === expected.mtimeNs
+  );
 }
 
 // The macOS Data volume, which firmlinks /Users, /private and the rest into
@@ -245,6 +260,17 @@ export type ReadOnlyIdentities = ReadonlyMap<string, string>;
 const NO_READ_ONLY_IDENTITIES: ReadOnlyIdentities = new Map();
 
 /**
+ * The real path of the working directory, spelled as process.cwd() spells it:
+ * on Windows realpath ends a UNC share root with a separator and cwd does not.
+ */
+function resolvedWorkingDirectory(): string {
+  const resolved = fs.realpathSync.native(".");
+  return onWindows() && isWindowsUncRoot(resolved)
+    ? resolved.replace(/\\$/, "")
+    : resolved;
+}
+
+/**
  * Refuse a write to `target` when the working directory, the anchor just
  * entered, is a read-only directory or inside one (#5867). The walk steps up
  * through ".." one directory at a time, so what is compared is the directory
@@ -266,16 +292,15 @@ function refuseReadOnlyAnchor(
   let below: string | undefined;
   try {
     for (;;) {
-      const identity = `${stats.dev}:${stats.ino}`;
-      // The root is its own parent, so the walk stops there.
-      if (identity === below) break;
-      // A volume that reports no inode has no identity to compare; none is
-      // recorded for it either (identityOf in read-only-directories.ts).
-      const directory = stats.ino === 0n ? undefined : readOnly.get(identity);
+      const identity = stats.ino === 0n ? undefined : `${stats.dev}:${stats.ino}`;
+      // A repeated zero inode says nothing about reaching the root.
+      const position = identity ?? process.cwd();
+      if (position === below) break;
+      const directory = identity === undefined ? undefined : readOnly.get(identity);
       if (directory !== undefined) {
         throw readOnlyRefusal(target, "is in", directory);
       }
-      below = identity;
+      below = position;
       process.chdir("..");
       stats = fs.statSync(".", { bigint: true });
     }
@@ -283,7 +308,11 @@ function refuseReadOnlyAnchor(
     process.chdir(anchor);
   }
   const back = fs.statSync(".", { bigint: true });
-  if (back.dev !== anchored.dev || back.ino !== anchored.ino) {
+  if (
+    back.dev !== anchored.dev ||
+    back.ino !== anchored.ino ||
+    (back.ino === 0n && !isSameDirectory(resolvedWorkingDirectory(), anchor))
+  ) {
     throw directoryChangedError(anchor);
   }
 }
@@ -378,7 +407,7 @@ function openInDirectory(
     const fd = fs.openSync(name, flags, mode);
     try {
       const opened = fs.fstatSync(fd, { bigint: true });
-      if (!isSameEntry(fs.lstatSync(name, { bigint: true }), opened)) {
+      if (!matchesSnapshot(fs.lstatSync(name, { bigint: true }), opened)) {
         throw directoryChangedError(path.dirname(filePath));
       }
       return { fd, opened };
@@ -452,7 +481,7 @@ export async function overwriteFileInDirectory(
   );
   let writing = false;
   try {
-    if (!opened.isFile() || !isSameEntry(expected, opened)) {
+    if (!opened.isFile() || !matchesSnapshot(expected, opened)) {
       throw new Error(
         `Refusing to write: ${filePath} was replaced while it was being opened`,
       );
@@ -655,7 +684,7 @@ export async function appendFileInDirectory(
     readOnly,
   );
   try {
-    if (!opened.isFile() || !isSameEntry(expected, opened)) {
+    if (!opened.isFile() || !matchesSnapshot(expected, opened)) {
       throw new Error(
         `Refusing to append: ${filePath} was replaced while it was being opened`,
       );
@@ -707,7 +736,7 @@ function returnStaged(staged: string, name: string): boolean {
 /**
  * Whether `destinationDirectory` is the directory at `sourcePath` or lies
  * inside it (#5555), so the move would put a directory into itself. Decided
- * by identity, not by comparing path strings: each directory from
+ * by identity where available. Each directory from
  * `destinationDirectory` up to the root is stat'd and compared with the
  * source, so another spelling of the same directory (a different case on a
  * case-insensitive volume, another normalization) cannot slip past. The
@@ -734,7 +763,11 @@ function isInsideSource(
   }
   for (let directory = destinationDirectory; ; ) {
     try {
-      if (isSameEntry(fs.statSync(directory, { bigint: true }), source)) {
+      const ancestor = fs.statSync(directory, { bigint: true });
+      // Both paths already have their resolved spelling. Compare whole
+      // ancestors exactly, even on Windows with a case-sensitive share.
+      const same = compareEntryIdentity(ancestor, source);
+      if (same ?? isSameDirectory(directory, sourcePath)) {
         return true;
       }
     } catch {
@@ -803,7 +836,16 @@ export function renameIntoDirectory(
     } catch (error) {
       throw namingPath(error, name, sourcePath);
     }
-    const staged = fs.lstatSync(held, { bigint: true });
+    let staged: fs.BigIntStats;
+    try {
+      staged = fs.lstatSync(held, { bigint: true });
+    } catch (error) {
+      if (returnStaged(held, name)) throw error;
+      throw new Error(
+        `${(error as Error).message}. Could not restore ${sourcePath}. The staged entry was left at ${path.join(sourceDirectory, held)}`,
+        { cause: error },
+      );
+    }
     refuseReadOnlySource(
       sourcePath,
       staged,
@@ -829,7 +871,7 @@ export function renameIntoDirectory(
         }
         throw error;
       }
-      if (!isSameEntry(fs.lstatSync(landing, { bigint: true }), expected)) {
+      if (!matchesSnapshot(fs.lstatSync(landing, { bigint: true }), expected)) {
         // An entry another process put under the fresh name, after seeing
         // it, at the end of a swapped path: send it back the way it came.
         // The source is still where step 1 put it.
@@ -874,7 +916,7 @@ export function renameIntoDirectory(
           } catch {
             return false;
           }
-          if (!isSameEntry(fs.lstatSync(staged, { bigint: true }), expected)) {
+          if (!matchesSnapshot(fs.lstatSync(staged, { bigint: true }), expected)) {
             returnStaged(staged, path.join(destinationDirectory, landing));
             return false;
           }
@@ -935,19 +977,30 @@ function seconds(nanoseconds: bigint): string {
   return String(Number(nanoseconds) / 1e9);
 }
 
-function keepModeAndTimes(fd: number, source: fs.BigIntStats): Promise<void> {
-  return new Promise((resolve, reject) =>
-    fs.fchmod(fd, Number(source.mode & 0o777n), (chmodError) =>
-      chmodError
-        ? reject(chmodError)
-        : // In seconds from the nanosecond fields: a Date keeps only
-          // milliseconds.
-          fs.futimes(
-            fd,
-            seconds(source.atimeNs),
-            seconds(source.mtimeNs),
-            (timesError) => (timesError ? reject(timesError) : resolve()),
-          ),
+async function keepModeAndTimes(
+  fd: number,
+  source: fs.BigIntStats,
+  opened: EntryIdentity,
+): Promise<void> {
+  const mode = source.mode & 0o777n;
+  // SSHFS-Win can reject fchmod even when the permissions already match.
+  // Check the open copy after writing. A required mode change must succeed.
+  const alreadySet =
+    onWindows() &&
+    opened.ino === 0n &&
+    (fs.fstatSync(fd, { bigint: true }).mode & 0o777n) === mode;
+  if (!alreadySet) {
+    await new Promise<void>((resolve, reject) =>
+      fs.fchmod(fd, Number(mode), (error) => (error ? reject(error) : resolve())),
+    );
+  }
+  // In seconds from the nanosecond fields: a Date keeps only milliseconds.
+  await new Promise<void>((resolve, reject) =>
+    fs.futimes(
+      fd,
+      seconds(source.atimeNs),
+      seconds(source.mtimeNs),
+      (error) => (error ? reject(error) : resolve()),
     ),
   );
 }
@@ -1041,7 +1094,7 @@ function openSourceInDirectory(
     }
     try {
       const opened = fs.fstatSync(fd, { bigint: true });
-      if (!opened.isFile() || !isSameEntry(found, opened)) {
+      if (!opened.isFile() || !matchesSnapshot(found, opened)) {
         throw new Error(
           `Refusing to ${operation}: ${sourcePath} was replaced while it was being opened`,
         );
@@ -1060,7 +1113,7 @@ function openSourceInDirectory(
  */
 function confirmInDirectory(
   filePath: string,
-  expected: EntryIdentity,
+  expected: CopiedFile,
   message: string,
 ): void {
   const name = path.basename(filePath);
@@ -1073,7 +1126,15 @@ function confirmInDirectory(
         throw error;
       }
     }
-    if (!found || !isSameEntry(found, expected)) {
+    // Creation-time metadata cannot verify the contents of a completed copy.
+    if (
+      found &&
+      "statError" in expected &&
+      (found.ino === 0n || expected.stat.ino === 0n || (onWindows() && found.dev === 0n))
+    ) {
+      throw expected.statError;
+    }
+    if (!found || !found.isFile() || !matchesSnapshot(found, expected.stat)) {
       throw new Error(message);
     }
   });
@@ -1085,15 +1146,14 @@ function confirmInDirectory(
  */
 function removeFromDirectory(
   filePath: string,
-  expected: EntryIdentity,
-  snapshot?: Pick<fs.BigIntStats, "size" | "mtimeNs" | "ctimeNs">,
+  expected: fs.BigIntStats,
   readOnly: ReadOnlyIdentities = NO_READ_ONLY_IDENTITIES,
 ): void {
   const name = path.basename(filePath);
   inDirectory(path.dirname(filePath), () => {
     refuseReadOnlyAnchor(filePath, readOnly);
     const found = fs.lstatSync(name, { bigint: true });
-    if (!isSameEntry(found, expected)) {
+    if (!found.isFile() || compareEntryIdentity(found, expected) === false) {
       throw new Error(
         `Refusing to remove: ${filePath} was replaced during the move`,
       );
@@ -1101,10 +1161,9 @@ function removeFromDirectory(
     // The same file, written to in place after it was copied: removing it
     // would lose what was written, so the copy is the one that goes.
     if (
-      snapshot &&
-      (found.size !== snapshot.size ||
-        found.mtimeNs !== snapshot.mtimeNs ||
-        found.ctimeNs !== snapshot.ctimeNs)
+      found.size !== expected.size ||
+      found.mtimeNs !== expected.mtimeNs ||
+      found.ctimeNs !== expected.ctimeNs
     ) {
       throw new Error(
         `Refusing to remove: ${filePath} changed during the move`,
@@ -1114,25 +1173,48 @@ function removeFromDirectory(
   });
 }
 
-/** Remove a copy this move created, keeping the error that made it necessary. */
-function discardCopy(destinationPath: string, created: EntryIdentity): void {
+interface CopiedFile {
+  stat: EntryIdentity;
+  statError?: unknown;
+}
+
+/** Only unlink a failed copy if its identity is still verifiable. */
+function discardCopy(
+  destinationPath: string,
+  created: EntryIdentity,
+  cause: unknown,
+  readOnly: ReadOnlyIdentities,
+): never {
+  let outcome: string;
   try {
-    removeFromDirectory(destinationPath, created);
-  } catch {
-    // Left in place; the error that made the move fail is the one to report.
+    const name = path.basename(destinationPath);
+    outcome = inDirectory(path.dirname(destinationPath), () => {
+      refuseReadOnlyAnchor(destinationPath, readOnly);
+      const found = lstatIfPresent(name);
+      if (!found) return "cleanup skipped (destination already absent)";
+      if (!found.isFile() || compareEntryIdentity(found, created) !== true) {
+        return "cleanup skipped (could not verify ownership)";
+      }
+      fs.unlinkSync(name);
+      return "";
+    });
+  } catch (error) {
+    outcome = `cleanup failed (${String(error)})`;
   }
+  if (!outcome) throw cause;
+  throw new Error(`${String(cause)}. Copy ${outcome}: ${destinationPath}`, { cause });
 }
 
 /**
  * Create `destinationPath`, which must not exist, as a copy of the file open
- * at `sourceFd`, with its mode and times. A copy that fails is removed.
+ * at `sourceFd`, with its mode and times. Remove failed copies only if identified.
  */
 async function copyIntoNewFile(
   sourceFd: number,
   source: fs.BigIntStats,
   destinationPath: string,
   readOnly: ReadOnlyIdentities,
-): Promise<EntryIdentity> {
+): Promise<CopiedFile> {
   // O_EXCL: an existing file or symlink fails with EEXIST, never followed.
   const { fd, opened } = openInDirectory(
     destinationPath,
@@ -1146,10 +1228,7 @@ async function copyIntoNewFile(
     // a private file is never readable at the destination in between.
     0o600,
   );
-  // Where isSameEntry falls back to size and modification time (see there),
-  // the identity from the create goes stale as the copy is written, so it is
-  // read again from the descriptor before that closes.
-  let identity: EntryIdentity = opened;
+  const copy: CopiedFile = { stat: opened };
   try {
     try {
       const buffer = Buffer.alloc(64 * 1024);
@@ -1160,27 +1239,29 @@ async function copyIntoNewFile(
         }
         await writeChunk(fd, buffer.subarray(0, bytesRead));
       }
-      await keepModeAndTimes(fd, source);
+      await keepModeAndTimes(fd, source, opened);
     } finally {
+      // After a failure too: where size and time are part of the identity
+      // (compareEntryIdentity), writing has made the one from the create stale.
       try {
-        identity = fs.fstatSync(fd, { bigint: true });
-      } catch {
-        // Keep the identity from the create; the close reports the fault.
+        copy.stat = fs.fstatSync(fd, { bigint: true });
+      } catch (error) {
+        // The original device and inode still work for a reliable comparison.
+        copy.statError = error;
       }
       await close(fd);
     }
   } catch (error) {
-    discardCopy(destinationPath, identity);
-    throw error;
+    discardCopy(destinationPath, copy.stat, error, readOnly);
   }
-  return identity;
+  return copy;
 }
 
 /**
  * Move the regular file at `sourcePath` to `destinationPath`, which must not
  * exist, where the two are on different devices: copy it into a newly created
- * file, then remove the source. If any step fails, the copy is removed and the
- * source is left where it was.
+ * file, then remove the source. On failure keep the source and remove the
+ * copy only if it can still be identified.
  */
 export async function moveFileAcrossDevices(
   sourcePath: string,
@@ -1189,7 +1270,7 @@ export async function moveFileAcrossDevices(
 ): Promise<void> {
   const { fd, opened: source } = openSourceInDirectory(sourcePath, "move");
   // Set once the copy is complete; until then copyIntoNewFile cleans up.
-  let created: EntryIdentity | undefined;
+  let created: CopiedFile | undefined;
   try {
     try {
       created = await copyIntoNewFile(fd, source, destinationPath, readOnly);
@@ -1202,10 +1283,10 @@ export async function moveFileAcrossDevices(
       created,
       `Refusing to remove the source: ${destinationPath} was removed or replaced during the move`,
     );
-    removeFromDirectory(sourcePath, source, source, readOnly);
+    removeFromDirectory(sourcePath, source, readOnly);
   } catch (error) {
     if (created) {
-      discardCopy(destinationPath, created);
+      discardCopy(destinationPath, created.stat, error, readOnly);
     }
     throw error;
   }
@@ -1217,7 +1298,7 @@ export async function moveFileAcrossDevices(
  * checks. The source is opened relative to its anchored directory and must be
  * a regular file; the destination is created exclusively relative to its own,
  * owner-only until it is complete, and then takes the source's permissions and
- * times. A copy that fails is removed. The source is never changed.
+ * times. Only an identifiable failed copy is removed. The source never changes.
  */
 export async function copyFileInDirectory(
   sourcePath: string,
@@ -1226,7 +1307,7 @@ export async function copyFileInDirectory(
 ): Promise<void> {
   const { fd, opened: source } = openSourceInDirectory(sourcePath, "copy");
   // Set once the copy is complete; until then copyIntoNewFile cleans up.
-  let created: EntryIdentity | undefined;
+  let created: CopiedFile | undefined;
   try {
     try {
       created = await copyIntoNewFile(fd, source, destinationPath, readOnly);
@@ -1235,9 +1316,9 @@ export async function copyFileInDirectory(
     }
   } catch (error) {
     // A failure after the copy completed (closing the source) still fails
-    // the call, so the copy goes too, as the move's does.
+    // the call, so attempt cleanup under the same rules as a move.
     if (created) {
-      discardCopy(destinationPath, created);
+      discardCopy(destinationPath, created.stat, error, readOnly);
     }
     throw error;
   }
@@ -1246,11 +1327,12 @@ export async function copyFileInDirectory(
 /**
  * What tells one entry from another across the time a user takes to answer
  * (#5723). The creation time is part of it because a volume can give a new
- * file the inode number of one just deleted.
+ * file the inode number of one just deleted. With no inode, also check
+ * size and modification time, as in the confirmation digest.
  */
 export type DeletionIdentity = Pick<
   fs.BigIntStats,
-  "dev" | "ino" | "birthtimeNs"
+  "dev" | "ino" | "birthtimeNs" | "size" | "mtimeNs"
 >;
 
 /**
@@ -1261,6 +1343,12 @@ export type DeletionIdentity = Pick<
  * one itself. Nothing in POSIX or Node deletes by identity, so an entry put at
  * the name between the check and the call right after it would be the one
  * deleted.
+ *
+ * On Windows a network filesystem can report a delete it did not make
+ * (SSHFS-Win discards the server's error), so the name must be gone afterwards.
+ * There a refused delete of a full directory also leaves it cached as empty,
+ * which would stop rm from going into it. Listing it first caches what it
+ * really holds.
  */
 export function removeEntryInDirectory(
   entryPath: string,
@@ -1270,7 +1358,7 @@ export function removeEntryInDirectory(
   recursive = false,
 ): void {
   const name = path.basename(entryPath);
-  inDirectory(path.dirname(entryPath), () => {
+  const checkEntry = () => {
     refuseReadOnlyAnchor(entryPath, readOnly);
     const found = lstatIfPresent(name);
     if (
@@ -1278,6 +1366,8 @@ export function removeEntryInDirectory(
       found.dev !== expected.dev ||
       found.ino !== expected.ino ||
       found.birthtimeNs !== expected.birthtimeNs ||
+      (expected.ino === 0n &&
+        (found.size !== expected.size || found.mtimeNs !== expected.mtimeNs)) ||
       !(kind === "file" ? found.isFile() : found.isDirectory())
     ) {
       throw new Error(
@@ -1289,6 +1379,18 @@ export function removeEntryInDirectory(
     if (protectedDirectory !== undefined) {
       throw readOnlyRefusal(entryPath, "is in", protectedDirectory);
     }
+  };
+  inDirectory(path.dirname(entryPath), () => {
+    checkEntry();
+    if (recursive && onWindows()) {
+      try {
+        fs.readdirSync(name);
+      } catch {
+        // The checks and the removal below decide.
+      }
+      // Listing takes time, so check again right before the removal.
+      checkEntry();
+    }
     try {
       if (kind === "file") {
         fs.unlinkSync(name);
@@ -1297,10 +1399,32 @@ export function removeEntryInDirectory(
       } else {
         fs.rmdirSync(name);
       }
+      if (onWindows()) verifyRemoved(name, entryPath);
     } catch (error) {
+      if (recursive && onWindows() && error instanceof Error) {
+        error.message += ". Some of its contents may have been deleted";
+      }
       throw namingPath(error, name, entryPath);
     }
   });
+}
+
+/** Fail unless nothing is at `name` in the anchored directory any more. */
+function verifyRemoved(name: string, entryPath: string): void {
+  let found: fs.BigIntStats | undefined;
+  try {
+    found = lstatIfPresent(name);
+  } catch (error) {
+    throw new Error(
+      `Deletion could not be verified: ${entryPath} (${(error as NodeJS.ErrnoException).code ?? "unknown error"})`,
+      { cause: error },
+    );
+  }
+  if (found !== undefined) {
+    throw new Error(
+      `Deletion failed: ${entryPath} still exists although the system reported success`,
+    );
+  }
 }
 
 // Reads. The file is opened as the copy source above
@@ -1468,7 +1592,11 @@ export function createDirectoryInPlace(
       // The directory entered must be the one lstat found, so a swap between
       // the two (a link put in its place) cannot lead the step elsewhere.
       const entered = fs.statSync(".", { bigint: true });
-      if (entered.dev !== expected.dev || entered.ino !== expected.ino) {
+      if (
+        entered.dev !== expected.dev ||
+        entered.ino !== expected.ino ||
+        (entered.ino === 0n && !isSameDirectory(fs.realpathSync.native("."), step))
+      ) {
         throw directoryChangedError(step);
       }
       // Its parent's ancestry was checked at the anchor and at each step
@@ -1579,8 +1707,7 @@ export function readDirectoryInPlace(directory: string): fs.Dirent[] {
  * The two calls resolve the path separately, and the listing resolves it a
  * third time, so this detects a swap that is in place when it runs and
  * nothing more. The identities of two calls are compared by the caller as
- * they are (both are lstats of the path, so a `dev` an older libuv reports
- * as 0 is 0 in both; see isSameEntry for the path-against-handle case).
+ * they are. With no inode only the path, type and device checks remain.
  */
 function listedDirectoryIdentity(
   directory: string,

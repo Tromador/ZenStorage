@@ -9,6 +9,7 @@ import fs, { type BigIntStats } from "fs";
 import path from "path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  appendFileInDirectory,
   createDirectoryInPlace,
   createFileInDirectory,
   isChildDirectory,
@@ -195,6 +196,112 @@ describe("createFileInDirectory", () => {
       ).rejects.toThrow("Access denied");
     },
   );
+});
+
+describe("entry checks without inodes", () => {
+  const fields = { dev: 2817875038n, ino: 0n, birthtimeNs: 0n };
+
+  it.each(["overwrite", "append", "read"])(
+    "refuses a size change before %s",
+    async (action) => {
+      const file = path.join(dir, "file");
+      fs.writeFileSync(file, "original");
+      const expected = Object.assign(lstatBig(file), fields);
+      const { fstatSync, lstatSync } = fs;
+      vi.spyOn(fs, "lstatSync").mockImplementation((p) =>
+        Object.assign(lstatSync(p, { bigint: true }), fields),
+      );
+      vi.spyOn(fs, "fstatSync").mockImplementation((fd) =>
+        Object.assign(fstatSync(fd, { bigint: true }), fields, {
+          size: expected.size + 1n,
+        }),
+      );
+      const operation = action === "overwrite"
+        ? overwriteFileInDirectory(file, "new", expected)
+        : action === "append"
+          ? appendFileInDirectory(file, "new", expected)
+          : readFileInDirectory(file);
+      await expect(operation).rejects.toThrow(/changed|replaced/);
+      expect(fs.readFileSync(file, "utf8")).toBe("original");
+    },
+  );
+
+  it("checks ancestors above two directories with zero inodes", async () => {
+    const parent = path.join(dir, "one", "two");
+    fs.mkdirSync(parent, { recursive: true });
+    const root = lstatBig(dir);
+    const protectedIds = new Map([[`${root.dev}:${root.ino}`, dir]]);
+    const { statSync } = fs;
+    vi.spyOn(fs, "statSync").mockImplementation((p) => {
+      const stats = statSync(p, { bigint: true });
+      return process.cwd().startsWith(path.join(dir, "one"))
+        ? Object.assign(stats, fields)
+        : stats;
+    });
+    const file = path.join(parent, "new");
+    await expect(createFileInDirectory(file, "data", false, protectedIds))
+      .rejects.toThrow(/read-only/i);
+    expect(fs.existsSync(file)).toBe(false);
+  });
+
+  // Windows drops the trailing separator of a share root from the working
+  // directory, while realpath keeps it.
+  const share = "\\\\server\\share";
+  it.each([
+    [share, `${share}\\`, true],
+    ["\\\\?\\UNC\\server\\share", "\\\\?\\UNC\\server\\share\\", true],
+    [`${share}\\sub`, `${share}\\sub`, true],
+    [share, "\\\\server\\other\\", false],
+    [share, "\\\\server\\Share\\", false],
+    [share, `${share}\\sub`, false],
+    [`${share}\\sub`, `${share}\\Sub`, false],
+    [`${share}\\sub`, `${share}\\sub\\`, false],
+  ])(
+    "returns to the anchor %s resolved as %s: %s",
+    async (anchor, resolved, same) => {
+      const { statSync } = fs;
+      const { chdir, cwd: getcwd } = process;
+      // Stand `dir` in for the anchor, with nothing above it.
+      const workingDirectory = () => (getcwd() === dir ? anchor : getcwd());
+      vi.spyOn(process, "cwd").mockImplementation(workingDirectory);
+      vi.spyOn(process, "chdir").mockImplementation((to) => {
+        if (to === ".." && workingDirectory() === anchor) return;
+        chdir(to === anchor ? dir : to);
+      });
+      vi.spyOn(fs, "statSync").mockImplementation((p) =>
+        Object.assign(statSync(p, { bigint: true }), fields),
+      );
+      const realpath = vi
+        .spyOn(fs.realpathSync, "native")
+        .mockReturnValue(resolved);
+      Object.defineProperty(process, "platform", { value: "win32" });
+      const file = path.join(dir, "new");
+      // A read-only directory on another volume, one with inodes.
+      const elsewhere = new Map([["1:1", "C:\\protected"]]);
+      const create = createFileInDirectory(file, "data", false, elsewhere);
+      if (same) await create;
+      else await expect(create).rejects.toThrow(/directory on the path changed/);
+      expect(realpath).toHaveBeenCalledWith(".");
+      expect(fs.existsSync(file)).toBe(same);
+    },
+  );
+
+  it.skipIf(!symlinks)("checks the resolved step when mkdir has no inode", () => {
+    const { statSync, lstatSync } = fs;
+    vi.spyOn(fs, "statSync").mockImplementation((p) =>
+      Object.assign(statSync(p, { bigint: true }), fields),
+    );
+    vi.spyOn(fs, "lstatSync").mockImplementationOnce((p) => {
+      const found = Object.assign(lstatSync(p, { bigint: true }), fields);
+      fs.renameSync(String(p), "elsewhere");
+      fs.symlinkSync(outside, String(p));
+      return found;
+    });
+    Object.defineProperty(process, "platform", { value: "win32" });
+    expect(() => createDirectoryInPlace(path.join(dir, "a", "b")))
+      .toThrow(/directory on the path changed/);
+    expect(fs.readdirSync(outside)).toEqual([]);
+  });
 });
 
 describe("overwriteFileInDirectory", () => {

@@ -11,7 +11,10 @@ import {
   normalizePathFormat,
   expandHome,
 } from "./path-utils.js";
-import { isPathWithinAllowedDirectories } from "./path-validation.js";
+import {
+  isPathWithinAllowedDirectories,
+  isWindowsUncRoot,
+} from "./path-validation.js";
 import {
   assertWritable,
   NO_READ_ONLY_DIRECTORIES,
@@ -420,6 +423,7 @@ async function namesOneEntry(
       configuredPath,
     );
     return (
+      requestedStats.ino !== 0n &&
       requestedStats.dev === configuredStats.dev &&
       requestedStats.ino === configuredStats.ino
     );
@@ -549,13 +553,35 @@ async function anchorInAllowedDirectory(
   target: string,
   allowedDirectories: readonly string[],
   requestedPath: string,
-): Promise<{ realDirectory: string; parts: string[] } | undefined> {
+  preserveLeaf = false,
+): Promise<
+  { realDirectory: string; parts: string[]; rootLeaf?: boolean } | undefined
+> {
   const allowedDirectory = [...allowedDirectories]
     .sort((left, right) => right.length - left.length)
     .find((directory) =>
       isPathWithinAllowedDirectories(normalizePathFormat(target), [directory]),
     );
   if (!allowedDirectory) return undefined;
+  // If the root itself is the requested entry, walk its last component
+  // like any other leaf. Resolving the whole root would follow a link
+  // before inspection or deletion could see it.
+  const relative = path.relative(allowedDirectory, target);
+  const rootLeaf =
+    preserveLeaf &&
+    relative === "" &&
+    path.dirname(target) !== target &&
+    !(path.sep === "\\" && isWindowsUncRoot(target));
+  if (rootLeaf) {
+    // The configured name is allowed, whatever its parent resolves to. That
+    // parent is not: the walk returns only a link found at this name, and
+    // checks anything else against the allowed directories.
+    return {
+      realDirectory: await realpathWithTimeout(path.dirname(target)),
+      parts: [path.basename(target)],
+      rootLeaf,
+    };
+  }
   const realDirectory = await realpathWithTimeout(allowedDirectory);
   if (
     !isPathWithinAllowedDirectories(
@@ -565,13 +591,7 @@ async function anchorInAllowedDirectory(
   ) {
     throw new OutsideAllowedDirectoriesError(requestedPath, allowedDirectories);
   }
-  return {
-    realDirectory,
-    parts: path
-      .relative(allowedDirectory, target)
-      .split(path.sep)
-      .filter(Boolean),
-  };
+  return { realDirectory, parts: relative.split(path.sep).filter(Boolean) };
 }
 
 /**
@@ -612,6 +632,7 @@ async function resolveUnicodeEquivalentPath(
     absolutePath,
     allowedDirectories,
     absolutePath,
+    refuseLink || inspectLink,
   );
   /* v8 ignore next 3 -- validatePath calls this only after the same allow-list check passed, so a containing directory always exists */
   if (!anchor) {
@@ -762,7 +783,9 @@ async function resolveUnicodeEquivalentPath(
     // spelled with other letter case, which is then walked like any other.
     let name = part.name;
     let stats = await lstatEntry(path.join(currentPath, name));
-    if (!stats) {
+    // Only client input can be respelled. A configured root and the
+    // components read from a symlink are literal filesystem names.
+    if (!stats && !anchor.rootLeaf && part.origin === undefined) {
       const respelled = await respellMissingEntry(currentPath, name);
       if (respelled !== undefined) {
         name = respelled;
@@ -782,6 +805,11 @@ async function resolveUnicodeEquivalentPath(
             }),
           },
         );
+      }
+      if (anchor.rootLeaf) {
+        // The configured directory itself: its parent need not be allowed, so
+        // finish would refuse the path as outside. No code, as above.
+        throw new Error(`Allowed directory does not exist: ${absolutePath}`);
       }
       // Nothing below this point exists yet, so there are no symlinks left to
       // resolve.
@@ -1082,7 +1110,13 @@ export async function getEntryInfo(
   )
     return outside;
   try {
-    const target = await validatePath(entryPath, allowedDirectories, "read");
+    // From the request: a configured link's resolved location need not be
+    // inside the allowed directories, only its configured name is.
+    const target = await validatePath(
+      requestedPath,
+      allowedDirectories,
+      "read",
+    );
     const targetStats = statInDirectory(target);
     return {
       ...info,
@@ -1177,9 +1211,9 @@ export async function writeFileContent(
  *   only), and the opened handle must be the very file lstat saw (same device
  *   and inode, compared as BigInts so a 64-bit file id cannot round; where
  *   Windows reports no device for the path, same inode, size and mtime: see
- *   isSameEntry in pinned-directory.ts, #5154), which catches a swap between
- *   the lstat and the open. Once the handle is verified, every write goes
- *   through it.
+ *   compareEntryIdentity in pinned-directory.ts, #5154). With no inode,
+ *   type, size and mtime provide a best-effort check before any write.
+ *   Every write then goes through the checked handle.
  *
  * The trade-off is atomicity: a crash mid-write leaves a file holding parts of
  * the old and the new content, where the rename left one or the other. A write
@@ -1395,8 +1429,12 @@ export async function findDeletable(
     "lstat",
     entryPath,
   );
-  const { dev, ino, birthtimeNs } = stats;
-  const entry = { path: entryPath, kind, identity: { dev, ino, birthtimeNs } };
+  const { dev, ino, birthtimeNs, size, mtimeNs } = stats;
+  const entry = {
+    path: entryPath,
+    kind,
+    identity: { dev, ino, birthtimeNs, size, mtimeNs },
+  };
   if (kind === "file") {
     if (stats.isDirectory()) {
       throw new Error(
@@ -1897,7 +1935,9 @@ async function applyFileEditsInTurn(
     const replacementLines = (
       oldEndsLine && newEndsLine ? normalizedNew.slice(0, -1) : normalizedNew
     ).split("\n");
-    const contentLines = modifiedContent.split("\n");
+    // trimStart treats the byte order mark as reusable indentation.
+    const bom = modifiedContent.startsWith("\uFEFF") ? "\uFEFF" : "";
+    const contentLines = modifiedContent.slice(bom.length).split("\n");
     // With a trailing newline, the last matched line needs an element after
     // it in contentLines: that is what shows the file's newline is there.
     const lastStart =
@@ -1918,6 +1958,10 @@ async function applyFileEditsInTurn(
         // replaces, shifted by however much the edit indents or dedents it
         // relative to the matching oldText line (#4990). Lines beyond
         // oldText's length are placed relative to its last line.
+        if (i === 0) {
+          oldLines[0] = oldLines[0].replace(/^\uFEFF/, "");
+          replacementLines[0] = replacementLines[0].replace(/^\uFEFF/, "");
+        }
         const editUnit = indentUnit([...oldLines, ...replacementLines]);
         const fileUnit = indentUnit(contentLines);
         const newLines = replacementLines.map((line, j) => {
@@ -1940,7 +1984,7 @@ async function applyFileEditsInTurn(
         } else {
           contentLines.splice(i, oldLines.length, ...newLines);
         }
-        modifiedContent = contentLines.join("\n");
+        modifiedContent = bom + contentLines.join("\n");
         matchFound = true;
         break;
       }
@@ -2012,7 +2056,6 @@ export async function tailFile(
     // is quadratic in the number of chunks.
     const chunks: Buffer[] = [];
     let position = fileSize;
-    const chunk = Buffer.alloc(LINE_READ_CHUNK_SIZE);
     let newlinesFound = 0;
     // A final newline ends the last line rather than starting an empty one,
     // so it is not one of the N line breaks the loop needs to see. Set from
@@ -2026,11 +2069,21 @@ export async function tailFile(
       const atEnd = position === fileSize;
       position -= size;
 
-      const { bytesRead } = await fileHandle.read(chunk, 0, size, position);
-      if (!bytesRead) break;
-
-      const readData = Buffer.from(chunk.subarray(0, bytesRead));
-      if (atEnd && readData[bytesRead - 1] === 0x0a) newlinesNeeded++;
+      const readData = Buffer.alloc(size);
+      let filled = 0;
+      while (filled < size) {
+        const { bytesRead } = await fileHandle.read(
+          readData,
+          filled,
+          size - filled,
+          position + filled,
+        );
+        if (bytesRead === 0) {
+          throw new Error("Unexpected end of file reading tail");
+        }
+        filled += bytesRead;
+      }
+      if (atEnd && readData[size - 1] === 0x0a) newlinesNeeded++;
       chunks.push(readData);
       // Count the line breaks in this chunk only.
       for (

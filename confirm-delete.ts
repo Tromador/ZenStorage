@@ -16,7 +16,8 @@
 // digest of the kind, the resolved path and the entry's identity. The tool
 // validates the path again on the retry, and the answer counts only if the
 // entry it finds now has the same digest. An answer given for one path cannot
-// be spent on another, nor on a file put there since. The state comes back
+// be spent on another. Without an inode, matching size and modification time
+// are best effort and cannot rule out a replacement. The state comes back
 // through the client, so it is signed and expires (the SDK rejects a tampered
 // or expired one with -32602 before the handler runs). It also counts once:
 // the same file can come back to the same path (from another hard link, say),
@@ -129,7 +130,7 @@ export function canAskUser(
   );
 }
 
-/** One value for the entry, different for any other path or any other entry. */
+/** Bind the answer to the path, scope and available evidence for this entry. */
 function digestOf({ kind, path, identity, recursive }: DeletableEntry): string {
   const { dev, ino, birthtimeNs } = identity;
   return createHash("sha256")
@@ -139,6 +140,7 @@ function digestOf({ kind, path, identity, recursive }: DeletableEntry): string {
         recursive === true,
         path,
         `${dev}:${ino}:${birthtimeNs}`,
+        ...(ino === 0n ? [String(identity.size), String(identity.mtimeNs)] : []),
       ]),
     )
     .digest("base64url");
@@ -230,13 +232,13 @@ export async function confirmDelete(
   canAsk: boolean,
   allowUnconfirmed: boolean,
 ): Promise<InputRequiredResult | undefined> {
-  if (!canAsk) {
+  if (answer === undefined) {
+    if (canAsk) return ask(entry);
     if (allowUnconfirmed) return undefined;
     throw new Error(
       `Nothing was deleted: deleting ${entry.path} needs the user's confirmation, and the server cannot ask for it on this connection (the client does not support form elicitation, or is a 2025-era client over HTTP). The server's operator can allow deleting without confirmation by starting it with ${ALLOW_UNCONFIRMED_DELETE}.`,
     );
   }
-  if (answer === undefined) return ask(entry);
   if (answer.action !== "accept") {
     throw new Error(
       `Nothing was deleted: the user ${answer.action === "decline" ? "declined" : "cancelled"} the request to delete ${entry.path}.`,
@@ -244,7 +246,7 @@ export async function confirmDelete(
   }
   if (answer.target !== digestOf(entry)) {
     throw new Error(
-      `Nothing was deleted: ${entry.path} is not the entry the user was asked about. It was replaced, or the path changed, after the question; call the tool again to ask again.`,
+      `Nothing was deleted: ${entry.path} is not the entry the user was asked about. The entry, path or deletion scope changed. Call the tool again to ask again.`,
     );
   }
   if (!answer.confirmed) {

@@ -162,6 +162,29 @@ describe("the allow-list boundary", () => {
     expect(textOf(result)).toMatch(/^Access denied - path outside/);
   });
 
+  it.each([false, true])(
+    "lists a literal ~ under . with home allowed: %s",
+    async (allowHome) => {
+      vi.spyOn(os, "homedir").mockReturnValue(outside);
+      if (allowHome) {
+        await conn.close();
+        conn = await connect([dir, outside]);
+        client = conn.client;
+      }
+      await fs.mkdir(path.join(dir, "~"));
+      await fs.writeFile(path.join(dir, "~", "literal.txt"), "");
+      const result = await call(client, "directory_tree", { path: "." });
+      expect(result.isError, textOf(result)).toBeFalsy();
+      expect(JSON.parse(textOf(result))).toEqual([
+        {
+          name: "~",
+          type: "directory",
+          children: [{ name: "literal.txt", type: "file" }],
+        },
+      ]);
+    },
+  );
+
   it("refuses a ~ path outside the allowed directories, after expanding it", async () => {
     const result = await read("~/x.txt");
     expect(textOf(result)).toBe(
@@ -236,6 +259,112 @@ describe("relative paths", () => {
 });
 
 describe("symlinks", () => {
+  it.skipIf(process.platform === "win32")(
+    "inspects a configured link itself and refuses deletion after retargeting",
+    async () => {
+      const link = path.join(outside, "alias");
+      const file = path.join(dir, "child.txt");
+      await fs.writeFile(file, "keep");
+      await fs.symlink(dir, link);
+      await conn.close();
+      conn = await connect([link, dir]);
+      client = conn.client;
+      const inspect = async () =>
+        textOf(await call(client, "get_file_info", { path: link }));
+      const info = await inspect();
+      expect(info).toContain("type: symbolic_link");
+      expect(info).toContain("symlinkTargetType: directory");
+      expect(textOf(await read(path.join(link, "child.txt")))).toBe("keep");
+
+      await fs.unlink(link);
+      await fs.symlink(file, link);
+      const result = await call(client, "delete_file", { path: link });
+      expect(result.isError).toBe(true);
+      expect(textOf(result)).toContain("is a symbolic link");
+      expect(await fs.readlink(link)).toBe(file);
+      expect(await fs.readFile(file, "utf8")).toBe("keep");
+
+      await fs.unlink(link);
+      await fs.symlink(path.join(outside, "secret.txt"), link);
+      const hidden = await inspect();
+      expect(hidden).toContain("symlinkStatus: outside_allowed_directories");
+      expect(hidden).not.toContain("secret.txt");
+      expect(hidden).not.toContain("symlinkTarget");
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "inspects a configured link whose parent is itself a link",
+    async () => {
+      const parent = path.join(outside, "real");
+      const link = path.join(outside, "parent", "alias");
+      const file = path.join(dir, "child.txt");
+      await fs.mkdir(parent);
+      await fs.symlink(parent, path.dirname(link));
+      await fs.writeFile(path.join(parent, "sibling.txt"), "private");
+      await fs.writeFile(file, "keep");
+      await fs.symlink(dir, link);
+      await conn.close();
+      conn = await connect([link, dir]);
+      client = conn.client;
+      const inspect = async (target = link) =>
+        textOf(await call(client, "get_file_info", { path: target }));
+      const retarget = async (target: string) => {
+        await fs.unlink(link);
+        await fs.symlink(target, link);
+      };
+      const refuseDeletion = async (tool: string) => {
+        const target = await fs.readlink(link);
+        const result = await call(client, tool, { path: link });
+        expect(result.isError).toBe(true);
+        expect(textOf(result)).toContain("is a symbolic link");
+        expect(await fs.readlink(link)).toBe(target);
+        expect(await fs.readFile(file, "utf8")).toBe("keep");
+      };
+
+      const directory = await inspect();
+      expect(directory).toContain("type: symbolic_link");
+      expect(directory).toContain(`symlinkTarget: ${dir}`);
+      expect(directory).toContain("symlinkStatus: valid");
+      expect(directory).toContain("symlinkTargetType: directory");
+      expect(textOf(await read(path.join(link, "child.txt")))).toBe("keep");
+      await refuseDeletion("delete_directory");
+
+      // Only the configured name is allowed, not the directory holding it.
+      for (const other of [
+        path.join(parent, "sibling.txt"),
+        path.join(path.dirname(link), "sibling.txt"),
+        path.join(parent, "alias"),
+        parent,
+      ]) {
+        expect(await inspect(other)).toMatch(/^Access denied - path outside/);
+      }
+
+      await retarget(file);
+      expect(await inspect()).toContain("symlinkTargetType: file");
+      await refuseDeletion("delete_file");
+
+      await retarget(path.join(dir, "missing"));
+      expect(await inspect()).toContain("symlinkStatus: broken");
+
+      await retarget(path.join(outside, "secret.txt"));
+      const hidden = await inspect();
+      expect(hidden).toContain("type: symbolic_link");
+      expect(hidden).toContain("symlinkStatus: outside_allowed_directories");
+      expect(hidden).not.toContain("secret.txt");
+      expect(hidden).not.toContain("symlinkTarget");
+      await refuseDeletion("delete_file");
+
+      // A file in the link's place is not the directory that was allowed.
+      await fs.unlink(link);
+      await fs.writeFile(link, "private");
+      expect(await inspect()).toMatch(/^Access denied - path outside/);
+      const result = await call(client, "delete_file", { path: link });
+      expect(textOf(result)).toMatch(/^Access denied - path outside/);
+      expect(await fs.readFile(link, "utf8")).toBe("private");
+    },
+  );
+
   it("follows a symlink that stays inside", async () => {
     await fs.writeFile(path.join(dir, "real.txt"), "real");
     await fs.symlink(path.join(dir, "real.txt"), path.join(dir, "alias.txt"));
@@ -394,6 +523,51 @@ describe("missing ancestors", () => {
     });
     expect(textOf(result)).toBe(`Parent directory does not exist: ${dir}`);
   });
+
+  describe.each(["get_file_info", "delete_file", "delete_directory"])(
+    "%s on a configured directory",
+    (tool) => {
+      it("says so when it no longer exists", async () => {
+        const root = path.join(outside, "root");
+        await fs.mkdir(root);
+        await conn.close();
+        conn = await connect([root, dir]);
+        client = conn.client;
+        await fs.rmdir(root);
+        const result = await call(client, tool, { path: root });
+        expect(result.isError).toBe(true);
+        expect(textOf(result)).toBe(
+          `Allowed directory does not exist: ${root}`,
+        );
+        // Its parent is as closed as before, whatever exists there.
+        for (const name of ["secret.txt", "missing"]) {
+          const other = await call(client, tool, {
+            path: path.join(outside, name),
+          });
+          expect(textOf(other)).toMatch(/^Access denied - path outside/);
+        }
+      });
+
+      it.skipIf(process.platform === "win32")(
+        "still finds the link there when only its target is missing",
+        async () => {
+          const link = path.join(outside, "alias");
+          const target = path.join(dir, "target");
+          await fs.symlink(target, link);
+          await conn.close();
+          conn = await connect([link, dir]);
+          client = conn.client;
+          const text = textOf(await call(client, tool, { path: link }));
+          expect(text).toContain(
+            tool === "get_file_info"
+              ? "symlinkStatus: broken"
+              : "is a symbolic link",
+          );
+          expect(await fs.readlink(link)).toBe(target);
+        },
+      );
+    },
+  );
 });
 
 describe("Unicode normalization", () => {
@@ -494,6 +668,26 @@ describe("Unicode space separators (#1970)", () => {
     await fs.writeFile(path.join(dir, onDisk), "shot");
     expect(textOf(await read(path.join(dir, typed)))).toBe("shot");
   });
+
+  it.skipIf(process.platform === "win32")(
+    "recovers a client spelling but never respells a stored link target",
+    async () => {
+      const sibling = path.join(dir, "a\u00a0b");
+      const link = path.join(dir, "link");
+      await fs.writeFile(sibling, "keep");
+      await fs.symlink("a b", link);
+      const info = await call(client, "get_file_info", { path: link });
+      expect(textOf(info)).toContain("symlinkStatus: broken");
+      const result = await call(client, "write_file", {
+        path: link,
+        content: "new",
+      });
+      expect(result.isError).toBe(true);
+      expect(textOf(result)).toContain("Broken symlink");
+      expect(await fs.readFile(sibling, "utf8")).toBe("keep");
+      expect(textOf(await read("a b"))).toBe("keep");
+    },
+  );
 
   it("moves a file whose U+00A0 the request spells as U+0020", async () => {
     await fs.mkdir(path.join(dir, "Images"));
